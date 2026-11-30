@@ -173,3 +173,8 @@ Posts can include raw `<style>` and `<script>` blocks (not frontmatter-wrapped) 
 - **Page transitions**: Swup (smooth navigation between pages)
 - **Search**: Pagefind (build-time indexing, no server needed)
 - **Comments**: Giscus (GitHub Discussions-based)
+
+## Git & Publishing Workflow
+
+- **Branch-only push**: AI agents are only allowed to commit and push changes to a feature branch; do **not** push directly to `main`, and do **not** use `gh` to create or merge pull requests.
+- **Manual merge handoff**: After pushing the branch, provide the direct GitHub PR link (`https://github.com/Pinellia451/blog-fuwari/pull/new/<branch-name>`) so the user can review and merge manually.
