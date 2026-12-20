@@ -41,6 +41,7 @@ export const tagDisplayMap: Record<string, string> = {
 	clash: "Clash",
 	"mobile-network": "移动网络",
 	esim: "eSIM",
+	"wifi-calling": "Wi-Fi Calling",
 	voxi: "VOXI",
 	giffgaff: "giffgaff",
 
@@ -82,6 +83,8 @@ export const tagDisplayMap: Record<string, string> = {
 	// ── iOS 侧载 ──
 	ios: "iOS",
 	iphone: "iPhone",
+	"apple-watch": "Apple Watch",
+	iap2: "iAP2",
 	sidestore: "SideStore",
 	livecontainer: "LiveContainer",
 	sideload: "侧载",
