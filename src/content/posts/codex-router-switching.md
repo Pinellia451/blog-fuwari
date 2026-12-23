@@ -1,6 +1,7 @@
 ---
 title: 远程服务器 Codex 使用本地 AiMaMi 中转服务指南
 published: 2026-07-18
+updated: 2026-12-23
 description: 分享我在远程服务器上让 Codex 通过 SSH 反向隧道连接本地 AiMaMi 中转服务，并在官方模型与智能路由之间安全切换的实操方案。
 tags: [codex, ai, shell, ssh, tooling]
 category: 环境与系统
@@ -529,8 +530,32 @@ codex-provider sync
 ~/codex-switch.sh
 ```
 
+## 顺手排个坑：Codex CLI 怎么更新都卡在旧版本
+
+后来折腾本地 Codex 时还踩过一个挺隐蔽的坑：反复跑 `npm install -g @openai/codex`，每次都卡上两分多钟，最后不报错正常退出，但 `codex --version` 怎么看都死死停在旧版 `0.172.0`（哪怕后台的 `app-server-daemon` 都已经自己升到最新版了）。
+
+翻了一下 `~/.npm/_logs/` 里的 debug 日志才破案，原来是终端里误设了错误的代理端口：
+
+- 本机代理（如 ClashX Meta）实际监听在 `127.0.0.1:7899`，但我之前为了给远端 SSH 服务器做代理转发，在终端里手滑 `export` 了给远端用的端口 `17899`（`http_proxy=http://127.0.0.1:17899`），本机根本没监听这个端口；
+- `npm` 发出去的请求全撞上 `ECONNREFUSED`，重试了大概 140 秒全失败后，**静默回退到了过期的本地缓存（`cache stale` / `cache hit`）**，把缓存里的 `0.172.0` 原地重装了一遍，最后还给了一个 `exit 0`（`info ok`），表面上完全看不出更新失败；
+- 顺带还查出 `~/.npmrc` 里挂着早就废弃的 `http://registry.npm.taobao.org`，每次请求都得先 301 跳转到 `https://registry.npmmirror.com`，失败时还会把重试耗时直接翻倍。
+
+解法很直接：把终端里的代理端口改回真实的 `7899`（如果开了 TUN 直接 `unset` 掉错误的代理变量也行），顺手把 `~/.npmrc` 里的源换成 `https://registry.npmmirror.com` 或官方源，再显式装 `@latest` 即可：
+
+```bash
+export http_proxy=http://127.0.0.1:7899 https_proxy=http://127.0.0.1:7899 all_proxy=http://127.0.0.1:7899
+npm install -g @openai/codex@latest --registry=https://registry.npmjs.org
+```
+
 ## 参考资料
 
 - [Codex Advanced Configuration：Profiles](https://learn.chatgpt.com/docs/config-file/config-advanced#profiles)
 - [Codex Configuration Reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 - [Codex Environment Variables](https://learn.chatgpt.com/docs/config-file/environment-variables)
+
+## 补记（2026-12-23）
+
+这套基于 **AiMaMi** 的中转与切换方案我现在已经弃用，全面迁移到了 **Magpie**。如果你也在折腾远程服务器接入本地中转以及本机与远端的 Codex 同步，可以直接看后续的新方案：
+
+- [远程服务器接入本地 Magpie 指南](/posts/remote-server-magpie-setup/)
+- [macOS 下 Magpie 与 Codex 配置同步方案](/posts/macos-magpie-codex-sync/)

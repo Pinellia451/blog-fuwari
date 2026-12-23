@@ -98,6 +98,38 @@ export const tagDisplayMap: Record<string, string> = {
 	orbstack: "OrbStack",
 	"apple-container": "Apple Container",
 	devops: "DevOps",
+
+	// ── 组网 / 网络 / 防火墙 ──
+	easytier: "EasyTier",
+	easyconnect: "EasyConnect",
+	network: "网络",
+	nas: "NAS",
+	nat: "NAT 打洞",
+	ipv6: "IPv6",
+	acl: "ACL",
+	firewall: "防火墙",
+	ufw: "UFW",
+
+	// ── Antigravity / AI 工具链 / 排障 ──
+	antigravity: "Antigravity",
+	"agy-powertools": "Power Tools",
+	plugin: "插件",
+	troubleshooting: "排障",
+	wps: "WPS",
+	mcp: "MCP",
+	jsapi: "JSAPI",
+
+	// ── 系统 / 存储 / 图像处理 / 游戏 ──
+	wsl: "WSL",
+	apfs: "APFS",
+	ocr: "OCR",
+	lama: "LaMa",
+	inpainting: "图像修复",
+	opencv: "OpenCV",
+	"stardew-valley": "星露谷物语",
+	keyboard: "键盘",
+	mchose: "MCHOSE",
+	hid: "HID",
 };
 
 /**
