@@ -124,6 +124,9 @@ export const tagDisplayMap: Record<string, string> = {
 	inpainting: "图像修复",
 	opencv: "OpenCV",
 	"stardew-valley": "星露谷物语",
+	keyboard: "键盘",
+	mchose: "MCHOSE",
+	hid: "HID",
 };
 
 /**
