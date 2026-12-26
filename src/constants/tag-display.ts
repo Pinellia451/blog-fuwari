@@ -130,6 +130,12 @@ export const tagDisplayMap: Record<string, string> = {
 	keyboard: "键盘",
 	mchose: "MCHOSE",
 	hid: "HID",
+
+	// ── AI / 视频换脸 ──
+	comfyui: "ComfyUI",
+	lora: "LoRA",
+	"face-swap": "视频换脸",
+	gguf: "GGUF",
 };
 
 /**
