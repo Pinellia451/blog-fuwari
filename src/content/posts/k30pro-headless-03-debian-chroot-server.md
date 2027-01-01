@@ -15,21 +15,21 @@ device: MacBook Pro
 > 2. [（二）硬件路线取舍与盲刷 LineageOS 22.2](/posts/k30pro-headless-02-hardware-and-lineageos/)：为什么放弃假电池直供电、装回原中框并攻克无屏换系统
 > 3. **（三）原生 Debian 12 chroot 共存、电池保护与防火墙**（本篇）：在手机里跑起 7×24 Linux 服务、70%–80% 充放电保护与独立链防火墙
 
-把底层的硬件和纯净 Android 15 理顺之后，这台 K30 Pro 就成了一台非常有潜力的家庭小服务器。和手里已有的两台 2 核公网 VPS 相比，它的硬件底子明显更强：
+把底层硬件和纯净 Android 15 理顺之后，这台 K30 Pro 作为家庭计算节点的潜力才真正释放出来。与手头在用的两台 2 核公网 VPS 相比，它的基础算力和性价比优势非常明显：
 
 | 对比维度 | K30 Pro (`poco-f2-pro`) | 常见 2C 公网 VPS |
 | :--- | :--- | :--- |
 | **处理器** | 骁龙 865（8 核 ARM64，最高 2.84 GHz） | 2 核 vCPU |
 | **内存与存储** | **7.4 GiB RAM**（+ 4 GiB Swap）/ **106 GB UFS 3.1** | 1.7~3.6 GiB RAM / 40~59 GB 云盘 |
-| **能耗与流量** | 家里待机仅 **1~2W**，无按量出网流量费 | 按出网流量计费或海外高延迟 |
+| **能耗与流量** | 家里待机仅 **1~2W**，不计按量出网流量费 | 按出网流量计费或海外高延迟 |
 
-当然它也有两个客观边界：**运行在 Android Linux 4.19 内核的 `chroot` 容器中，没有原生 `systemd` 和标准 Docker**（适合直接跑二进制服务、Python/Node/Go/Rust、Caddy、轻量数据库），且为 **ARM64 架构**。
+当然它也有两个客观边界：**运行在 Android Linux 4.19 内核的 `chroot` 容器中，没有原生 `systemd` 和标准 Docker**（因此更适合直接运行编译好的二进制服务、Python/Node/Go/Rust、Caddy 或轻量数据库），且为 **ARM64 架构**。
 
 ---
 
 ## 一、核心原理：Android 15 与 Debian 12 是如何共存的？
 
-很多人好奇“在手机里装 Debian”是不是跑了个虚拟机——其实不是。这里的方案本质上是**零虚拟化开销的原生 `chroot` 容器**：
+在手机里跑 Debian，并不是装了个慢吞吞的虚拟机或用户态模拟器，而是利用 Root 权限做了一个**零虚拟化开销的原生 `chroot` 容器**：
 
 ```text
 ┌───────────────────────────────────────────────────────────┐
@@ -39,102 +39,137 @@ device: MacBook Pro
 ├─────────────────────────────┬─────────────────────────────┤
 │       Android 15 空间        │    Debian 12 ARM64 (chroot) │
 │  · 负责 Wi-Fi / 电池管理     │  · 解压在 /data/local/linux/ │
-│  · 70-80% 充电保护守护       │    debian 目录下             │
+│  · 70-80% 充放电保护守护     │    debian 目录下             │
 │  · EasyTier 组网 (et0)      │  · 挂载了 /proc /sys /dev    │
 │  · USB/无线 ADB 应急通道     │  · 运行 Dropbear SSH (2222)  │
 │  · 开机自动拉起右侧 Debian    │  · 运行常规 Linux 服务与脚本  │
 └─────────────────────────────┴─────────────────────────────┘
 ```
 
-- **怎么装上去的**：把官方 Debian 12.15（Bookworm）ARM64 根文件系统解压到 `/data/local/linux/debian/`，开机时由控制脚本把 `/proc`、`/sys`、`/dev` 等内核接口绑定挂载进去，再用 `chroot` 切换根目录拉起 SSH 服务。
-- **共存体验**：没有虚拟化翻译层，CPU 与内存直接吃满原生性能；网络也与 Android 完全共享，连上家里 Wi-Fi 和 EasyTier 后，日常直接在电脑终端 `ssh` 进去用，跟连一台普通的 ARM64 Linux 服务器几乎没有区别。
+- **它是怎么装上去的**：把官方 Debian 12.15（Bookworm）ARM64 根文件系统（`rootfs.tar.xz`）直接解压到 `/data/local/linux/debian/`。每次开机时，由 Magisk `service.d` 脚本把宿主的 `/proc`、`/sys`、`/dev`、`/dev/pts` 以及 `tmpfs` 绑定挂载进去，再用 `chroot` 切换根目录拉起 SSH 守护进程。
+- **共存的实用体验**：因为共享同一个内核与网络协议栈，CPU 和内存性能零损耗；Android 连上家里 Wi-Fi 与 EasyTier 后，Debian 内直接共享网络，你在 Debian 里监听的任意端口都能直接被局域网或内网访问。日常直接在电脑终端 `ssh` 进去管理，手感与普通 ARM64 云服务器几乎一致。
 
 ---
 
-## 二、模块一：Debian 12 运行时与顺手的终端环境
+## 二、模块一：Debian 12 运行时与终端环境定制
 
-### 2.1 运行时配置与联网权限打通
+### 2.1 挂载规则与 Android 网络权限打通
 
-将官方 LXC rootfs 解压并把 `/data/local/linux/debian` 以 `suid,dev,exec` 重新挂载后，还需要处理两处 Android 特有的环境差异才能正常用 `apt`：
-- **联网用户组**：Android 内核开启了网络权限校验（`CONFIG_ANDROID_PARANOID_NETWORK`），需要把 `aid_inet:x:3003:root,_apt` 写入 `/etc/group`；
-- **关闭 `apt` 沙盒降权**：在 `/etc/apt/apt.conf.d/99android-sandbox` 写入 `APT::Sandbox::User "root";`，避免下载阶段因权限映射报错。
+Android 分区挂载默认可能带 `nosuid` 或限制进程网络权限，因此启动脚本 `debian-ctl.sh` 在挂载阶段必须做好两件事：
+1. 对 `/data/local/linux/debian` 执行一次自绑定并 `mount -o remount,suid,dev,exec`，否则 `sudo`/`doas` 等提权程序会失效；
+2. 由于 Android 内核开启了 `CONFIG_ANDROID_PARANOID_NETWORK`（只有特定 GID 的进程才能创建网络套接字），必须在 Debian 内的 `/etc/group` 中加入 `aid_inet:x:3003:root,_apt`，并在 `/etc/apt/apt.conf.d/99android-sandbox` 写入 `APT::Sandbox::User "root";`，这样 `apt` 和普通用户才能正常联网。
 
 ### 2.2 统一定制：`minium` 用户、主机名与 Zsh/Starship
 
-为了让这台机器和其它 Linux 服务器保持一致的操作习惯：
-1. **修改主机名**：将 `/etc/hostname`、`/etc/hosts` 与开机启动脚本统一设为 **`poco-f2-pro`**（不再显示默认的 `localhost`）；
-2. **创建普通用户 `minium`**：加入 `sudo` 与 `aid_inet(3003)` 组，配置无密码提权与本机 SSH 公钥；
-3. **终端美化与快捷别名**：安装 `zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting` 与 `starship`（同步 Mac 端极简风格配置，SSH 登录后显示 `minium@poco-f2-pro`），并在电脑端 `~/.ssh/config` 配好默认以 `minium` 登录的别名（如 `ssh poco-f2-pro`）。
+为了和其它 Linux 服务器保持一致的操作习惯，顺手完成了全套终端定制：
+- **修改主机名**：将 `/etc/hostname`、`/etc/hosts` 以及启动脚本统一设置为 **`poco-f2-pro`**（不再显示默认的 `localhost`）；
+- **创建日常用户 `minium`**：加入 `sudo` 与 `aid_inet(3003)` 组，写入本机 `~/.ssh/common.pub` 公钥并配置免密提权，电脑端 `~/.ssh/config` 默认以 `minium` 登录；
+- **Zsh + Starship 主题**：安装 `zsh`、`zsh-autosuggestions`、`zsh-syntax-highlighting` 与 `starship`（同步 Mac 端极简配置文件，SSH 登录时自动展示 `minium@poco-f2-pro` 提示符）。
 
 ---
 
 ## 三、模块二：7×24 长期运行的三大守护
 
-为了像真正的服务器一样长期插电稳跑，我把此前在小米 13 上验证成熟的守护体系按 K30 Pro 的硬件特性移植了过来：
+硬件定型为保留原装电池后，为了让机器真正像服务器一样长期插电稳跑，我将此前在小米 13 上验证过的三套守护全部移植到了 K30 Pro 的 Magisk `service.d` 下。
 
 ### 3.1 充到 80% 停充、掉到 70% 再充的电池保护
 
-保留原装电池后，最需要防的是长期满电浮充导致的鼓包。通过移植 `battery-guard` 守护脚本（每 30 秒轮询 `/sys/class/power_supply/battery/capacity` 与 `temp`，控制高通节点 `/sys/class/power_supply/battery/input_suspend`）：
-- **日常区间控制**：电量 **`≥ 80%`** 写 `input_suspend=1` 停充泄压，掉到 **`≤ 70%`** 写 `0` 恢复充电；
-- **超温与低电兜底**：电池温度 **`≥ 43.0°C`** 强制停充、降回 **`≤ 39.0°C`** 恢复；电量 **`≤ 15%`** 无论处于何种状态强制恢复充电；脚本异常退出时自动恢复 `input_suspend=0`。
+长期插电最怕电池一直顶在 100% 满电电压下鼓包。通过移植 `battery-guard` 守护脚本，每 30 秒读取一次 `/sys/class/power_supply/battery/capacity` 与 `temp`，并直接控制 K30 Pro 实测有效的高通节点 `/sys/class/power_supply/battery/input_suspend`：
+- **日常区间保护**：电量 **`≥ 80%`** 时写 `input_suspend=1` 停充泄压，电量自然消耗掉到 **`≤ 70%`** 时写 `0` 恢复充电；
+- **高温与低电兜底**：电池温度 **`≥ 43.0°C`** 强制停充、降回 **`≤ 39.0°C`** 恢复；电量 **`≤ 15%`** 无论何种状态强制恢复充电；守护进程退出时自动恢复 `input_suspend=0` 防止卡死不充电。
 
 ### 3.2 与 Android `netd` 和平共处的防火墙（为什么不用 UFW）
 
-后续放在家里如果开启公网 IPv6，必须要有一道可靠的入站防火墙来保护端口（尤其是 ADB 5555 端口）。因为 Android 和 Debian 共享同一套内核，底层其实只有**同一张 `iptables` 表**，在 Debian SSH 里就能直接管整机防火墙。
+后续如果家里开启了公网 IPv6，把手机放在家庭网络里就必须有严格的入站防火墙。由于 Android 和 Debian 共享同一个内核，底层其实只有**同一张 `iptables` 表**——不存在“安卓一套、Linux 一套互相打架”的问题，在 Debian SSH 里就能管理整机防火墙。
 
-**为什么不能直接开 `ufw`？**
-1. 手机上的 Linux 4.19 内核跑的是 `iptables v1.8.10 (legacy)`，而 Debian 12 的 `ufw` 默认偏向 `nftables`；
-2. 更关键的是，`ufw enable` 会接管并重置整个 `INPUT/FORWARD` 默认策略，极易把 Android 系统进程 `netd` 自己的网络、热点或 EasyTier（`et0`）路由一并拦死。
+**但为什么不直接在 Debian 里装 `ufw` 来管？**
+1. 手机的 Linux 4.19 内核运行的是 `iptables v1.8.10 (legacy)`，而 Debian 12 的 `ufw` 默认偏向 `nftables`（内核缺少完整支持）；
+2. `ufw enable` 会清空并接管整条 `INPUT/FORWARD` 默认策略，极易误伤 Android 系统进程 `netd` 自己的流量统计、Wi-Fi 热点或 EasyTier（`et0`）路由。
 
-**最终方案——独立自定义链**：绝不清空全局表，只在 `INPUT` 最前面插入独立的自定义链（如 `ADB_TCP_IN`）：
-- **无线 ADB（5555 端口）**：仅放行 `127.0.0.1/32`、`::1/128`、EasyTier 网段（`10.x.x.0/24`）以及家里局域网（`192.168.0.0/16`），其余所有 IPv4 和公网 IPv6 流量一律 `DROP`；
-- **有线 USB ADB**：走 USB 通道（`/dev/usb-ffs/adb`），完全不受网络防火墙拦截，永远保留物理急救能力。
+**最稳妥的做法是“独立自定义链”**：绝不动全局默认表，只在 `INPUT` 最前面插入我们自己的独立入站链（例如 `ADB_TCP_IN`）：
+- **无线 ADB（5555 端口）**：仅放行本机回环（`127.0.0.1/32`、`::1/128`）、EasyTier 内网（`10.x.x.0/24`）以及家里局域网（`192.168.0.0/16`），其余所有 IPv4 与公网 IPv6 流量一律 `DROP`；
+- **有线 USB ADB**：走 USB 通道（`/dev/usb-ffs/adb`），完全不受网络防火墙拦截，永远保留物理急救通道。
 
-### 3.3 EasyTier 组网打底
+### 3.3 EasyTier 原生守护接入
 
-在 `/data/adb/easytier/` 部署原生 `easytier-core` 守护，通过独立网卡 `et0` 与路由表 `200` 和系统网络隔离共存，实测与家中电脑、NAS 及公网节点直连稳定，不依赖端口转发也能随时 SSH 维护。
+在 `/data/adb/easytier/` 部署原生 `easytier-core` 守护，通过独立网卡 `et0` 与策略路由表 `200` 和系统网络隔离共存，实测与家里电脑、NAS 及公网节点直连延迟稳定，外网环境下无需路由器端口映射也能直接 `ssh poco-f2-pro`。
 
 ---
 
 ## 四、疑难问题与解决方案
 
-在老旧的 **Linux 4.19 内核** 上运行 **Debian 12（glibc 2.36）** 用户态软件时，踩中了本次最隐蔽的两个兼容性大坑：
-
 ### 问题 1：OpenSSH `sshd` 与原版 `sudo` 双双 100% CPU 卡死
 
-- **现象**：OpenSSH 服务端启动正常，但客户端连上来在 banner 握手阶段直接超时挂死；后来配置好普通用户 `minium` 后，执行 `sudo whoami` 同样直接卡死不返回，后台进程 CPU 占满 100%。
-- **根因定位**：用 `strace` 跟踪发现，两个程序都死在了同一个系统调用上——glibc 2.36 的 **`close_range(3, 2147483647, 0)`**。Linux 4.19 内核尚未实现该系统调用，导致提权或子进程清理文件描述符时陷入死循环。
+- **现象**：Debian 12 装好 `openssh-server` 后，客户端连接会在 banner 握手阶段直接超时；后来新建普通用户 `minium` 并测试 `sudo whoami` 时，命令同样永久挂死，后台进程 CPU 占满 100%。
+- **根因定位**：用 `strace` 跟踪后发现，这两个看似无关的程序居然死在了完全相同的系统调用上——Debian 12（glibc 2.36）新增调用了 **`close_range(3, 2147483647, 0)`**，而手机的 **Linux 4.19 内核** 尚未实现该调用，导致子进程清理文件描述符时陷入死循环。
 - **解决方案**：
-  1. **SSH 服务端替换为 Dropbear**（`dropbear -R -s -p 2222`，仅允许密钥登录），轻量无 `close_range` 依赖，秒级响应；
-  2. **安装 `opendoas` 替代 `sudo`**，配置 `/etc/doas.conf` 允许 `minium` 免密提权，并用两行脚本 `/usr/local/bin/sudo` 转发给 `/usr/bin/doas`，命令行习惯无缝兼容且零卡顿。
+  1. **SSH 服务端替换为 Dropbear**（`dropbear -R -s -p 2222`，禁用密码仅允许公钥登录），轻量且不触发 `close_range`，连接秒开；
+  2. **安装 `opendoas` 替代 `sudo`**，在 `/etc/doas.conf` 配置 `permit nopass minium as root`，并用两行包装脚本 `/usr/local/bin/sudo` 直接转调 `/usr/bin/doas`，命令行体验完全一致且零卡顿。
 
 ### 问题 2：Dropbear 拒绝 `useradd` 新建用户的公钥登录
 
-- **现象**：创建 `minium` 并配好 `authorized_keys` 后，不加 `-o BatchMode=yes` 直接 `ssh` 会一直卡在等待密码阶段。
-- **根因与解法**：`useradd` 默认在 `/etc/shadow` 里给新用户填了 `!`（账号锁定标记），Dropbear 会认为锁定账号不允许任何登录（包括公钥）。执行 `usermod -p '*' minium` 解除锁定标志即可秒连。
+- **现象**：给 `minium` 配好 `~/.ssh/authorized_keys` 后，不加 `-o BatchMode=yes` 直接 `ssh` 会一直卡在等待密码输入。
+- **根因与解法**：`useradd` 默认会在 `/etc/shadow` 中给未设密码的新账号填入 `!`（锁定标记），Dropbear 会把带 `!` 的账号视为已禁用而拒绝一切认证（包括公钥）。执行 `usermod -p '*' minium` 将锁定标记替换为 `*` 后立即免密秒连。
 
-### 问题 3：LXC Debian rootfs 初始无法解析域名
+### 问题 3：LXC 官方 rootfs 解压后无法解析域名
 
-- **现象**：刚解压完 rootfs 直接写入 `/etc/resolv.conf` 报错 `No such file or directory`，`apt-get update` 报域名解析失败。
-- **根因与解法**：LXC 默认镜像里的 `/etc/resolv.conf` 是一个指向 `/run/systemd/resolve/stub-resolv.conf` 的悬空软链接，先 `rm -f` 删掉软链接再写入常规 DNS（如 `223.5.5.5`）即可。
+- **现象**：解压后直接向 `/etc/resolv.conf` 写入 DNS 报错 `No such file or directory`，`apt-get update` 全程解析超时。
+- **根因与解法**：LXC 默认镜像里的 `/etc/resolv.conf` 是一个指向 `/run/systemd/resolve/stub-resolv.conf` 的悬空软链接，先 `rm -f` 删除该软链接，再重新写入可用 DNS（如 `223.5.5.5`）即可恢复。
+
+---
+
+## 五、系列总结与后续规划
+
+至此，一台屏幕彻底报废的红米 K30 Pro 完成了全部改造：从最初只能靠 TWRP 抢救权限，到评估供电与散热后收敛回原中框稳态硬件，再到在 Linux 4.19 内核上跑起纯净 Android 15 + Debian 12.15 ARM64、70%–80% 电池保护与单入口 `iptables` 防火墙。
+
+后续家里宽带配好公网 IPv6 后，只需要在这条独立防火墙链里按需放行具体服务端口（并配合 DDNS），这台待机不到 2W、拥有 8 核骁龙 865 与 7.4G 内存的静音小主机，就可以长期替代甚至超越常规入门级公网 VPS 承担各种家庭与个人服务了。
 
 ---
 
 ## 附：常用命令与参考清单
 
-### Debian `chroot` 日常管理（手机 Root 下执行）
+### 1. Debian `chroot` 控制脚本核心（`/data/local/linux/debian-ctl.sh`）
 
-```bash
-/data/local/linux/debian-ctl.sh start   # 挂载内核接口并启动 2222 端口 Dropbear
-/data/local/linux/debian-ctl.sh status  # 查看挂载状态与 dropbear 进程
-/data/local/linux/debian-ctl.sh stop    # 安全停止进程并卸载挂载点（关机前建议执行）
+```sh
+#!/system/bin/sh
+ROOTFS=/data/local/linux/debian
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount_fs() {
+  if ! grep -q " $ROOTFS " /proc/mounts; then
+    mount -o bind "$ROOTFS" "$ROOTFS"
+    mount -o remount,suid,dev,exec "$ROOTFS"
+  fi
+  grep -q " $ROOTFS/proc " /proc/mounts || mount -t proc proc "$ROOTFS/proc"
+  grep -q " $ROOTFS/sys " /proc/mounts || mount -t sysfs sysfs "$ROOTFS/sys"
+  grep -q " $ROOTFS/dev " /proc/mounts || mount -o bind /dev "$ROOTFS/dev"
+  mkdir -p "$ROOTFS/dev/pts" "$ROOTFS/dev/shm" "$ROOTFS/run"
+  grep -q " $ROOTFS/dev/pts " /proc/mounts || mount -t devpts devpts "$ROOTFS/dev/pts"
+  grep -q " $ROOTFS/dev/shm " /proc/mounts || mount -t tmpfs -o mode=1777,size=512M tmpfs "$ROOTFS/dev/shm"
+  grep -q " $ROOTFS/run " /proc/mounts || mount -t tmpfs -o mode=0755,size=64M tmpfs "$ROOTFS/run"
+}
+
+case "$1" in
+  start)
+    mount_fs
+    hostname poco-f2-pro
+    pgrep -x dropbear >/dev/null 2>&1 || chroot "$ROOTFS" /usr/sbin/dropbear -R -s -p 2222
+    ;;
+  stop)
+    pkill -x dropbear 2>/dev/null || true
+    for mp in run dev/shm dev/pts dev sys proc; do
+      umount "$ROOTFS/$mp" 2>/dev/null || umount -l "$ROOTFS/$mp" 2>/dev/null || true
+    done
+    umount "$ROOTFS" 2>/dev/null || umount -l "$ROOTFS" 2>/dev/null || true
+    ;;
+esac
 ```
 
-### 防火墙规则核验（5555 ADB 端口独立链示例）
+### 2. 防火墙独立链与电脑端 SSH 别名模板
 
 ```bash
+# 查看 5555 无线 ADB 防火墙规则
 iptables -w -S ADB_TCP_IN
-# 预期输出：
 # -N ADB_TCP_IN
 # -A ADB_TCP_IN -s 127.0.0.1/32 -j ACCEPT
 # -A ADB_TCP_IN -s 10.x.x.0/24 -j ACCEPT
@@ -142,9 +177,8 @@ iptables -w -S ADB_TCP_IN
 # -A ADB_TCP_IN -j DROP
 ```
 
-### 电脑端 SSH 别名模板（`~/.ssh/config`）
-
 ```text
+# ~/.ssh/config
 Host poco-f2-pro k30pro
     HostName 10.x.x.x
     Port 2222

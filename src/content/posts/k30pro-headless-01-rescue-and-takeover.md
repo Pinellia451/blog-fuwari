@@ -15,70 +15,89 @@ device: MacBook Pro
 > 2. [（二）硬件路线取舍与盲刷 LineageOS 22.2](/posts/k30pro-headless-02-hardware-and-lineageos/)：为什么放弃假电池直供电、装回原中框并攻克无屏换系统
 > 3. [（三）原生 Debian 12 chroot 共存、电池保护与防火墙](/posts/k30pro-headless-03-debian-chroot-server/)：在手机里跑起 7×24 Linux 服务、70%–80% 充放电保护与独立链防火墙
 
-手头有一台闲置很久的红米 K30 Pro（代号 `lmi`，骁龙 865，已解锁 Bootloader 并刷有 TWRP），因为屏幕和触摸彻底报废，又忘了锁屏密码，直接插电脑后 `adb devices` 只显示 `unauthorized`，成了一块彻底摸不着的“盲板”。
+手头有一台闲置的红米 K30 Pro（代号 `lmi`，骁龙 865，8GB + 128GB），屏幕和触摸已经彻底报废，机主又忘了锁屏密码。插上电脑后，`adb devices` 只显示一个冷冰冰的 `unauthorized`——屏幕亮不起来没法点“允许 USB 调试”，密码解不开也进不去桌面，几乎成了一块完全摸不着的“盲板”。
 
-本篇的目标很明确：**在不拆不焊、零变砖风险的前提下，让这台无屏手机重新变成电脑可完全控制的“无头（Headless）”设备**。整体方案分为两块：先建立**避免变砖的兜底系统**，再通过**离线注入凭证与系统原生配置**打通开机自动连接的 USB / 无线 ADB 通道，最后辅以 `scrcpy` 实现电脑端投屏操作。
+幸运的是，这台机器之前已经**解锁了 Bootloader（BL）**，并且刷有第三方 **TWRP Recovery**（命令行自动化友好）。有了这两个支点，我们就有办法在不拆机、零变砖风险的前提下，把这台废屏手机改造成电脑可以完全接管的**无头（Headless）计算节点**。
+
+本篇的整体思路非常清晰，分为两大块：
+1. **避免变砖的兜底系统**：在动任何系统数据之前，通过 TWRP 流式拉取全量关键分区并做 SHA256 校验，划定不可触碰的分区红线；
+2. **突破未授权与打通开机自联 ADB**：先用 TWRP 离线注入公钥绕过弹窗，再针对清密码后遇到的“二次失联”，直接离线修补 Android 原生二进制配置文件，让手机开机即自动启用 USB ADB 并关闭锁屏，配合 `scrcpy` 实现电脑端完整控屏。
 
 ---
 
 ## 一、模块一：避免变砖的兜底系统
 
-无屏设备最怕两件事：一是把底层分区刷坏救不回来；二是清空数据后失去 ADB 连接，再次陷入“屏幕看不到、电脑连不上”的死循环。
+无屏设备折腾最怕两件事：一是误刷底层分区导致直接黑砖，连 Fastboot 都进不去；二是清空 `/data` 后失去了所有调试通道，重新掉进“屏幕看不见、电脑连不上”的死循环。
 
-### 1.1 分区备份与校验策略
+### 1.1 十个关键分区的流式备份与分类
 
-由于手机已解锁 Bootloader 且能通过实体键组合盲进 Fastboot，只要不破坏引导链，就永远拥有“重来一次”的底气。在动手清密码和改系统之前，先引导进入 TWRP（此时 Recovery 自带 Root 权限且支持免授权 ADB），通过 `adb exec-out` 流式拉取 10 个核心分区到本地并生成 `SHA256SUMS.txt`：
+K30 Pro 采用的是 **A-only（非 A/B）分区架构**，拥有独立的 `recovery` 分区。引导至 TWRP 后，Recovery 本身自带完整 Root 权限且支持免授权 ADB，非常适合用 `adb exec-out` 直接把底层分区流式拉回电脑保存（无需占用手机内部存储）。
 
-- **可恢复系统与启动层**：`boot`、`recovery`、`dtbo`、`vbmeta`、`vbmeta_system`，以及包含完整系统分区的 `super`（流式压缩打包为 `super.img.gz`）。
-- **只备份不乱动的敏感分区**：`persist`（传感器与指纹校准）、`modemst1`、`modemst2`、`fsg`（基带与 IMEI）。
+在实际动手前，我将 10 个核心分区按风险等级分为两类进行全量备份与校验：
+
+| 分区类别 | 分区名称 | 备份用途与恢复策略 |
+| :--- | :--- | :--- |
+| **系统与引导层（可恢复）** | `boot`、`recovery`、`dtbo`、`vbmeta`、`vbmeta_system`、`super` | 容纳内核、Recovery、设备树、AVB 校验头与完整系统镜像（`super` 经 `gzip` 流式压缩后约 1.2 GB）。系统起不来时随时可用 `fastboot` 原样刷回。 |
+| **校准与基带层（只看不碰）** | `persist`、`modemst1`、`modemst2`、`fsg` | 保存传感器/屏幕指纹校准参数与基带 IMEI。**极其敏感，备份完封存即可，除非明确确认损坏，否则绝对不主动刷写。** |
 
 > [!CAUTION]
-> **四条救砖红线**：
-> 1. 绝不回锁 Bootloader，也不刷写未知来源的官方全量包覆盖掉已有的 Root 与 Recovery；
-> 2. 除非明确确认基带或传感器损坏，否则**绝对不要盲目刷写 `persist`、`modemst1`、`modemst2`、`fsg`**；
-> 3. 任何未经过内存试跑（`fastboot boot`）的新内核或 Recovery 镜像，不直接写入 Flash；
-> 4. 每次清空 `/data` 或刷机后，必须先在 TWRP 确认连接通道初始化完毕再重启进系统。
+> **无屏改造的四条防变砖红线**：
+> 1. **严禁回锁 Bootloader**：一旦回锁且系统无法启动，没有屏幕几乎无法再盲操解锁；
+> 2. **严禁触碰底层引导与基带**：`xbl`、`abl`、`tz`、`hyp` 与上述基带/校准分区绝不盲刷；
+> 3. **先内存试跑，再永久刷写**：任何新下载或新修补的 `recovery.img` / `boot.img`，先用 `fastboot boot` 在内存中引导验证通过后再执行 `fastboot flash`；
+> 4. **重启前先初始化连接**：每次清空 `/data` 或刷入新系统，必须在 TWRP 确认 ADB 公钥与 USB 调试配置已就位，再重启进 Android。
 
 ---
 
 ## 二、模块二：突破未授权与打通开机自联 ADB
 
-很多人在 TWRP 里把电脑公钥写进 `/data/misc/adb/adb_keys` 后，以为万事大吉；但如果顺手格式化 `/data` 清除了旧锁屏密码，重启进系统后依然会连不上。要想真正实现“上电即连”，必须同时打通下面两层。
+有了完整备份兜底后，接下来的任务是把“盲板”变成“开机即连、跳过锁屏、随时能投屏”的无头节点。这需要同时打通**公钥授权**与**系统原生 USB 枚举**两层。
 
-### 2.1 公钥授权层：绕过死屏授权弹窗
+### 2.1 公钥授权层：绕过死屏的 RSA 确认弹窗
 
-Android 的 RSA 授权弹窗依赖屏幕点击，无屏状态下只能趁着处于 TWRP 模式时，直接把电脑端的 `~/.android/adbkey.pub` 写入 `/data/misc/adb/adb_keys`。
+平时连接电脑时手机弹出的“允许 USB 调试吗？”本质上是把电脑端的 `~/.android/adbkey.pub` 写入手机 `/data/misc/adb/adb_keys`。在 TWRP 模式下挂载解密 `/data` 后，可以直接把这个公钥推送到目标路径。
 
-这里容易忽略的是**属主、权限与 SELinux 上下文**：`adbd` 对该文件校验极严，必须设置为 `1000:2000`（`system:shell`）、权限 `640`，并打上 `u:object_r:adb_keys_file:s0` 上下文，否则系统启动后会直接无视公钥。
+这里有一个极易踩坑的细节：**`adbd` 对 `adb_keys` 的文件属主、权限位和 SELinux 标签校验非常严格**。如果直接 `adb push` 上去变成 `root:root` 且上下文不对，进系统后依然会被当成未授权设备拒绝连接。推送后必须同步修正三项属性：
+- 属主：`chown 1000:2000`（`system:shell`）
+- 权限：`chmod 640`
+- SELinux 上下文：`chcon u:object_r:adb_keys_file:s0`
 
-### 2.2 系统配置层：离线接管 USB 枚举与开机向导
+### 2.2 系统配置层：格式化清密码后的原生配置接管
 
-格式化 `/data` 后，手机会回到出厂初始状态——此时系统默认开启了开机向导、**关闭了 USB 调试（`adb_enabled=0`）**，且 USB 模式被锁在纯 MTP。
+由于原系统设有锁屏密码且已遗忘，在 TWRP 中执行 `twrp format data` 清除了加密的用户数据。但问题随之而来：格式化 `/data` 会让手机回到“全新出厂初始化”状态——首次开机时，**Android 默认关闭 USB 调试（`adb_enabled=0`），开启开机向导，并将 USB 功能锁定在纯 MTP 传输模式**。
 
-如果直接重启，系统只会停在“欢迎界面”且不启动 `adbd`。因此需要在首次初始化生成配置文件后，回到 TWRP 将其拉回电脑离线修补再推回手机，一次性完成四件事：
-1. 开启 USB 调试（`adb_enabled=1`）并允许以 `mtp,adb` 模式枚举 USB；
-2. 跳过开机向导（`device_provisioned=1`、`user_setup_complete=1`）；
-3. 关闭锁屏密码验证并开启插电常亮防休眠（`stay_on_while_plugged_in=7`）；
-4. 通过电脑端的 `scrcpy` 直接接管画面与键鼠，验证桌面可用。
+这就意味着，光有 `adb_keys` 根本不够——`adbd` 在开机时压根不会被拉起。要让无屏手机跳过向导并主动暴露 ADB，必须在系统首次初始化生成 `/data/system/users/0/` 与 `/data/property/` 下的文件后，回到 TWRP 将其拉回电脑离线修补再推回手机：
+1. 在 `settings_global.xml` 中将 `adb_enabled` 设为 `1`、`device_provisioned` 设为 `1`、`stay_on_while_plugged_in` 设为 `7`（插电永不休眠）；
+2. 在 `settings_secure.xml` 中将 `user_setup_complete` 设为 `1`（直接跳过开机向导进桌面）；
+3. 在 `persistent_properties` 中追加 `persist.sys.usb.config=mtp,adb`；
+4. 重启进系统连上 ADB 后，执行 `locksettings set-disabled true` 关闭锁屏，并用 `scrcpy` 验证桌面操作完全正常。
 
 ---
 
 ## 三、疑难问题与解决方案
 
-### 问题 1：格式化 `/data` 后，为什么塞了 Magisk 脚本还是连不上 ADB？
+### 问题 1：格式化 `/data` 后，为什么塞了 Magisk 开机脚本还是连不上 ADB？
 
-- **现象**：格式化 `/data` 清密码后，只把 `busybox` 放回 `/data/adb/magisk/` 并写入了 `service.d` 自启脚本，结果重启后不仅脚本没跑，电脑 `adb devices` 还是空的。
-- **根因定位**：查看 `/cache/magisk.log.bak` 发现两层阻断：
-  1. Magisk 初始化启动脚本时不仅依赖 `busybox`，还会校验完整环境（缺失配套二进制与 `stub.apk` 会直接报错 `cert: invalid APK format` 并中止）；
-  2. 更关键的是，Android 13 的系统设置文件（`settings_global.xml`、`settings_secure.xml`）已改为 **ABX 二进制 XML** 格式，而 `persistent_properties` 则是 **protobuf** 二进制格式——它们把 USB 锁死在纯 MTP，在开机脚本运行前就阻断了 `adbd`。
+- **现象**：刚开始为了省事，在格式化 `/data` 后把之前提取的 `busybox` 放回 `/data/adb/magisk/`，并往 `post-fs-data.d` 和 `service.d` 写入了强制开启 USB ADB 与跳过向导的脚本。结果重启进系统后，电脑端 `adb devices` 依然空空如也。
+- **根因排查**：重启回 TWRP 读取 `/cache/magisk.log.bak`，发现了两层阻断：
+  1. **Magisk 环境校验失败**：格式化 `/data` 清空了整个 `/data/adb/magisk/`。Magisk 在启动阶段不仅需要 `busybox`，还会校验同目录下的 `stub.apk` 与配套二进制文件——只放单个 `busybox` 会直接报错 `cert: invalid APK format` 并中止执行所有开机脚本；
+  2. **二进制配置文件锁死 USB**：从 Android 12/13 开始，`/data/system/users/0/settings_*.xml` 不再是纯文本 XML，而是 Google 的 **ABX（Android Binary XML）** 二进制格式；而 `/data/property/persistent_properties` 则是 **protobuf** 二进制格式。因为原生配置里写着 `adb_enabled=0`，系统 `UsbDeviceManager` 在用户态还没跑起来之前就把 USB 锁死在了纯 MTP（`0x4ee1`）。
 - **解决方案**：
-  1. 从官方 `Magisk.apk` 中提取完整的 13 个环境文件补齐 `/data/adb/magisk/`；
-  2. 写一段轻量 Python 脚本直接解析并修改二进制 ABX 文件（改写 `adb_enabled`、`device_provisioned`、`user_setup_complete`、`stay_on_while_plugged_in`）和 protobuf 文件（追加 `persist.sys.usb.config=mtp,adb`），原样保留属主与 SELinux 上下文推回手机。重启后免授权 USB ADB 立刻上线。
+  1. 从官方 `Magisk.apk` 中解出完整的 13 个核心环境文件（二进制、脚本与 `stub.apk`）全部同步至 `/data/adb/magisk/`；
+  2. 用 Python 写一段轻量脚本离线解析并修改 ABX 与 protobuf 文件（按原格式写回，不破坏任何其他键值），再严格还原 `uid/gid`（`1000:1000` / `0:0`）、`600` 权限与 SELinux 上下文。修改后重新引导，手机一进桌面就立刻弹出了已授权的 `device` 状态。
 
-### 问题 2：明明前一天还能连，主板断电重启后突然又变回 `unauthorized`？
+### 问题 2：前一天还好好的，断电重启后突然又变回 `unauthorized`？
 
-- **现象**：拔电重插或者关机再开后，原本已经授权过的电脑突然连不上了。
+- **现象**：头一天明明已经用 `adb_keys` 稳稳连上了电脑，结果主板彻底断电再重启一次，电脑又变成了未授权状态。
 - **根因与解法**：在 Android 11 及以上版本中，系统自带 7 天未连接自动吊销 ADB 授权的机制（无屏幕主板断电后系统时钟重置，联网经 NTP 校准跳变后极易误触发该机制），因此连上后务必执行 `settings put global adb_allowed_connection_time 0` 关闭过期限制，避免之后连不到 ADB。
+
+---
+
+## 四、小结与下篇预告
+
+到这里，这台碎屏红米 K30 Pro 已经彻底脱离了“盲板”状态：我们有了完整的底层分区备份、验证了不依赖屏幕的离线配置接管链路，并且能在 Mac 上通过 USB ADB 和 `scrcpy` 顺畅操作桌面。
+
+但此时的手机仍然是一台带着破损屏幕总成、跑着臃肿 Android 13（内置 68 个 Google 相关包）的普通手机。接下来在 **中篇** 里，我会记录它是如何从零散硬件方案收敛回“原装中框 + 拆屏敞口散热”，以及如何在无屏状态下绕过各种坑把系统重刷为纯净的 LineageOS 22.2。
 
 ---
 
@@ -87,27 +106,30 @@ Android 的 RSA 授权弹窗依赖屏幕点击，无屏状态下只能趁着处�
 ### 核心分区流式备份（TWRP 环境下执行）
 
 ```bash
-# 示例：备份引导与基带校准分区，super 分区流式压缩保存
+# 1. 备份引导、设备树与基带校准分区
 for p in boot recovery dtbo persist modemst1 modemst2 fsg vbmeta vbmeta_system; do
   adb exec-out "dd if=/dev/block/by-name/$p bs=4M 2>/dev/null" > "${p}.img"
 done
+
+# 2. 流式压缩备份 super 系统大分区并生成校验和
 adb exec-out "dd if=/dev/block/by-name/super bs=4M 2>/dev/null | gzip -1" > super.img.gz
 shasum -a 256 *.img super.img.gz > SHA256SUMS.txt
 ```
 
-### 防失联关键配置与权限表
+### 无头接管关键配置与权限对照表
 
-| 目标路径 | 关键修改项 | 必需属主 / 权限 / 上下文 |
+| 手机内目标路径 | 作用与关键修改项 | 必需属主 / 权限 / SELinux 上下文 |
 | :--- | :--- | :--- |
-| `/data/misc/adb/adb_keys` | 写入 `~/.android/adbkey.pub` | `1000:2000` / `640` / `u:object_r:adb_keys_file:s0` |
-| `/data/system/users/0/settings_global.xml` | `adb_enabled=1`、`device_provisioned=1`、`stay_on_while_plugged_in=7` | `1000:1000` / `600` / `u:object_r:system_data_file:s0` |
-| `/data/system/users/0/settings_secure.xml` | `user_setup_complete=1` | `1000:1000` / `600` / `u:object_r:system_data_file:s0` |
-| `/data/property/persistent_properties` | 追加 `persist.sys.usb.config=mtp,adb` | `0:0` / `600` / `u:object_r:property_data_file:s0` |
+| `/data/misc/adb/adb_keys` | 写入 `~/.android/adbkey.pub` 绕过授权弹窗 | `1000:2000` / `640` / `u:object_r:adb_keys_file:s0` |
+| `/data/system/users/0/settings_global.xml` | ABX 修改：`adb_enabled=1`、`device_provisioned=1`、`stay_on_while_plugged_in=7` | `1000:1000` / `600` / `u:object_r:system_data_file:s0` |
+| `/data/system/users/0/settings_secure.xml` | ABX 修改：`user_setup_complete=1` | `1000:1000` / `600` / `u:object_r:system_data_file:s0` |
+| `/data/property/persistent_properties` | protobuf 追加：`persist.sys.usb.config=mtp,adb` | `0:0` / `600` / `u:object_r:property_data_file:s0` |
 
-### 每次进系统后的必跑加固命令
+### 首次连上 ADB 后的必跑加固命令
 
 ```bash
-# 永久关闭 7 天 ADB 密钥自动吊销，并关闭锁屏
+# 永久关闭 7 天 ADB 密钥自动吊销，关闭锁屏并开启无线 ADB（5555 端口）
 adb shell settings put global adb_allowed_connection_time 0
 adb shell locksettings set-disabled true
+adb tcpip 5555
 ```
