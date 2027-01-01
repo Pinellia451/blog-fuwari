@@ -74,7 +74,9 @@ Android 分区挂载默认可能带 `nosuid` 或限制进程网络权限，因�
 
 ### 3.1 充到 80% 停充、掉到 70% 再充的电池保护
 
-长期插电最怕电池一直顶在 100% 满电电压下鼓包。通过移植 `battery-guard` 守护脚本，每 30 秒读取一次 `/sys/class/power_supply/battery/capacity` 与 `temp`，并直接控制 K30 Pro 实测有效的高通节点 `/sys/class/power_supply/battery/input_suspend`：
+长期插电最怕电池一直顶在 100% 满电电压下鼓包。关于高通机型旁路供电与区间保护的实测对比（包含小米 13 与 K30 Pro 的节点差异），可以单独看这篇：[《把手机改造成 7×24 服务器时，怎么靠 Root 搞定旁路供电与电池保护？》](/posts/android-bypass-charging-and-battery-guard/)。
+
+在 K30 Pro 上通过移植 `battery-guard` 守护脚本，每 30 秒读取一次 `/sys/class/power_supply/battery/capacity` 与 `temp`，并直接控制高通节点 `/sys/class/power_supply/battery/input_suspend`：
 - **日常区间保护**：电量 **`≥ 80%`** 时写 `input_suspend=1` 停充泄压，电量自然消耗掉到 **`≤ 70%`** 时写 `0` 恢复充电；
 - **高温与低电兜底**：电池温度 **`≥ 43.0°C`** 强制停充、降回 **`≤ 39.0°C`** 恢复；电量 **`≤ 15%`** 无论何种状态强制恢复充电；守护进程退出时自动恢复 `input_suspend=0` 防止卡死不充电。
 
