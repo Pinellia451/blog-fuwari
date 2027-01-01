@@ -136,6 +136,13 @@ export const tagDisplayMap: Record<string, string> = {
 	lora: "LoRA",
 	"face-swap": "视频换脸",
 	gguf: "GGUF",
+
+	// ── 手机无头服务器改造 ──
+	debian: "Debian",
+	lineageos: "LineageOS",
+	magisk: "Magisk",
+	hardware: "硬件折腾",
+	chroot: "chroot",
 };
 
 /**
