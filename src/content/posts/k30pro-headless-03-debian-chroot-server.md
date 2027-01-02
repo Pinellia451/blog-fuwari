@@ -190,3 +190,30 @@ Host poco-f2-pro k30pro
     ServerAliveInterval 30
     ServerAliveCountMax 3
 ```
+
+---
+
+## 五、托管前收尾：待机功耗排障、纯 C 功耗探针与 Agent 工作区
+
+机器跑稳之后准备长期托管，临托管前又做了三件收尾工作，顺便抓出了一个隐藏很深的“电老虎”。
+
+### 1. 无线待机 3 W 偏高排障：残留 `sudo` 进程卡死内核态
+
+前面把 Debian 里的 `sudo` 换成了 `opendoas`，但替换前有 4 个遗留的 `sudo whoami` 进程因为 Linux 4.19 内核的 `close_range` 兼容问题卡在了内核态循环里，4 个核心长期满载，连 `kill -9` 都杀不掉，导致无屏纯待机功耗一直吊在 **3.0–3.39 W**。
+
+确认 `opendoas` 已接管且脚本无误后，执行一次干净重启清掉了这 4 个僵尸进程，无线待机功耗立刻回落到 **0.49–0.71 W**（CPU 30–37 °C），按此估算一个月纯待机耗电仅约 **0.5–0.6 度**。
+
+### 2. 纯 C 轻量功耗探针（`powerprobe` / `power-stat`）
+
+为了像服务器探针一样随时回查最近 1 小时、24 小时或 7 天的能耗，没有用较重的 Python 或常驻安卓 App，而是写了一个零外部依赖的纯 C 小工具直接编进 `chroot`：
+
+- **资源占用极低**：编译 `strip` 后仅 **67 KB**，后台守护进程常驻内存 **840 KB**，CPU 占用几乎为 0。
+- **定长二进制记录**：每 15 秒采一次电池、USB 输入与 CPU 温度，按固定 **32 字节**追加写入 `/var/lib/powerprobe/samples.bin`，每天自动清理 30 天前的过期记录。
+- **双模式积分**：配合 `battery-guard` 的 70%–80% 充放循环，断充直放时按电池 `V × I` 算主板功耗，插电补电时按 USB 输入扣除充电功率，终端敲 `power-stat now` 或 `power-stat 24h` 即可出实时瓦数、累计 Wh/kWh 与时间轴柱状图。
+
+### 3. 初始化 AI Agent 工作区与自愈校验
+
+托管后大概率会让不同的 AI Agent 远程接手维护，因此在 Debian 用户主目录初始化了 `~/AGENTS.md`（并软链为 `CLAUDE.md` 与 `GEMINI.md`）以及一键巡检脚本 `~/scripts/healthcheck.sh`：
+
+- 明确写死核心红线：禁用原版 `sudo` / `openssh-server`（防止再触发 4.19 内核死循环）、无 `systemd` 的服务启停方式、EasyTier 与 `battery-guard` 守护位置、以及 `ADB_TCP_IN` 防火墙规则。
+- 最后模拟了 **EasyTier 核心进程崩溃（`kill -9` 自动拉起）** 与 **通过组网远程重启（全套守护自愈恢复）** 两项压测，确认托管后断网自愈、重启自连、功耗与温控全部闭环。
